@@ -1,0 +1,19 @@
+# Direct notebook dependencies plus Jupyter and TensorBoard.
+# Unpinned: the source environment contains development/CUDA builds and
+# does not include threadpoolctl; this is not an exact environment lock.
+aerosandbox
+casadi
+control
+do-mpc
+gymnasium
+matplotlib
+numpy
+osqp
+pandas
+scipy
+stable-baselines3
+tabulate
+threadpoolctl
+torch
+tensorboard
+jupyter

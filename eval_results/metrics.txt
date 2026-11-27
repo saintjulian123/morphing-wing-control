@@ -1,0 +1,26 @@
+MORPHING WING MISSION EVALUATION
+==================================================
+BASE_label: Baseline
+BASE_fuel_burned_kg: 1.9036933288344535
+BASE_mean_LD: 13.505989255653072
+BASE_peak_LD: 14.673109224351196
+BASE_dlam_max: 0.0
+BASE_stable_frac: 1.0
+BASE_phys_mean_pct: 63.83410883192047
+BASE_theta_rms_deg: 28.272402939345636
+BASE_phi_rms_deg: 47.62256987310421
+BASE_theta_rms_CL: 28.672007170953325
+BASE_phi_rms_CL: 48.51925455105454
+DDPG_label: DDPG+MPC+LQR
+DDPG_fuel_burned_kg: 0.02928455521890605
+DDPG_mean_LD: 14.673109224351197
+DDPG_peak_LD: 14.673109224351196
+DDPG_dlam_max: 0.0
+DDPG_stable_frac: 1.0
+DDPG_phys_mean_pct: 7.659385547073286
+DDPG_theta_rms_deg: 28.37609768426766
+DDPG_phi_rms_deg: 47.052263716205175
+DDPG_theta_rms_CL: nan
+DDPG_phi_rms_CL: nan
+fuel_saving_pct: 98.46
+LD_improvement_pct: 8.64

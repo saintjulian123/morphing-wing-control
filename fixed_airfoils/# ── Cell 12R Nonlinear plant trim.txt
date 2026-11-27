@@ -1,0 +1,380 @@
+# ── Cell 12R: Nonlinear plant trim + numerical linearization scaffold ─────
+import numpy as np
+from scipy.optimize import minimize
+
+# -----------------------------------------------------------------------------
+# 1. Shared nonlinear plant model
+#    This mirrors Cell 11b physics as closely as possible, but as pure functions.
+# -----------------------------------------------------------------------------
+
+def plant6dof_step_like(
+    x: np.ndarray,
+    u_ctrl: np.ndarray,
+    phase: str,
+    lam: float,
+    fuel_frac: float
+) -> np.ndarray:
+    """
+    Continuous-time 6DOF-like state derivative model matching Cell 11b as closely
+    as possible.
+
+    State x:
+        [V, alpha_deg, beta_deg, h, phi, theta, psi, p, q, r]
+
+    Control u_ctrl:
+        [delta_e, delta_a, delta_r, throttle]
+        deflections in radians, throttle in [0,1]
+
+    Returns:
+        xdot with same state ordering
+    """
+    V, alpha_deg, beta_deg, h, phi, theta, psi, p, q, r = x
+    delta_e, delta_a, delta_r, throttle = u_ctrl
+
+    # Safety guards
+    V = float(np.clip(V, 15.0, 100.0))
+    h = float(max(h, 0.0))
+    alpha_deg = float(np.clip(alpha_deg, -10.0, 20.0))
+    beta_deg  = float(np.clip(beta_deg, -20.0, 20.0))
+    throttle  = float(np.clip(throttle, 0.0, 1.0))
+
+    alpha_rad = np.radians(alpha_deg)
+    beta_rad  = np.radians(beta_deg)
+
+    rho, _, _, _ = isa_atmosphere(h)
+    qbar = 0.5 * rho * V**2
+
+    m = compute_mass(fuel_frac)
+    inert = compute_inertia(fuel_frac)
+
+    S    = GEO["S"]
+    b    = GEO["b"]
+    cbar = GEO["cbar"]
+    g    = 9.80665
+
+    aero = aero_coeffs_full(
+        path=phase,
+        lam=lam,
+        alpha_deg=alpha_deg,
+        beta_deg=beta_deg,
+        p=p,
+        q=q,
+        r=r,
+        V=V,
+        h=h,
+        de=delta_e,
+        da=delta_a,
+        dr=delta_r,
+    )
+
+    # Aero forces and moments
+    L  = aero["CL"] * qbar * S
+    D  = aero["CD"] * qbar * S
+    Fy = aero["CY"] * qbar * S
+
+    Fx_aero = -D * np.cos(alpha_rad) + L * np.sin(alpha_rad)
+    Fz_aero = -L * np.cos(alpha_rad) - D * np.sin(alpha_rad)
+
+    T = compute_thrust(throttle, V, h)
+
+    Mx = aero["Cl"] * qbar * S * b
+    My = aero["CM"] * qbar * S * cbar
+    Mz = aero["Cn"] * qbar * S * b
+
+    sphi = np.sin(phi);   cphi = np.cos(phi)
+    sthe = np.sin(theta); cthe = np.cos(theta)
+
+    Fx = Fx_aero + T - m * g * sthe
+    Fy_total = Fy + m * g * cthe * sphi
+    Fz = Fz_aero + m * g * cthe * cphi
+
+    Ixx = inert["Ixx"]
+    Iyy = inert["Iyy"]
+    Izz = inert["Izz"]
+    Ixz = abs(inert["Ixz"])
+    Gam = Ixx * Izz - Ixz**2
+
+    # Body velocities
+    u_b = V * np.cos(alpha_rad) * np.cos(beta_rad)
+    v_b = V * np.sin(beta_rad)
+    w_b = V * np.sin(alpha_rad) * np.cos(beta_rad)
+
+    du = Fx / m - q * w_b + r * v_b
+    dv = Fy_total / m - r * u_b + p * w_b
+    dw = Fz / m - p * v_b + q * u_b
+
+    dp = (Izz * (Mx - (Izz - Iyy) * q * r) +
+          Ixz * (Mz - (Iyy - Ixx) * p * q)) / max(Gam, 1e-6)
+    dq = (My - (Ixx - Izz) * r * p - Ixz * (p**2 - r**2)) / max(Iyy, 1e-6)
+    dr = (Ixx * (Mz - (Iyy - Ixx) * p * q) +
+          Ixz * (Mx - (Izz - Iyy) * q * r)) / max(Gam, 1e-6)
+
+    dphi   = p + (q * sphi + r * cphi) * np.tan(np.clip(theta, -1.2, 1.2))
+    dtheta = q * cphi - r * sphi
+    dpsi   = (q * sphi + r * cphi) / max(cthe, 0.05)
+
+    dh = u_b * sthe - v_b * sphi * cthe - w_b * cphi * cthe
+
+    # Convert back to [V, alpha, beta]
+    V_safe = max(V, 1e-6)
+    dV = (u_b * du + v_b * dv + w_b * dw) / V_safe
+
+    denom_aw = max(u_b**2 + w_b**2, 1e-6)
+    dalpha = (u_b * dw - w_b * du) / denom_aw  # rad/s
+
+    beta_arg = np.clip(v_b / V_safe, -0.999999, 0.999999)
+    dbeta = (dv * V_safe - v_b * dV) / max(V_safe**2 * np.sqrt(1.0 - beta_arg**2), 1e-6)
+
+    xdot = np.array([
+        dV,
+        np.degrees(dalpha),
+        np.degrees(dbeta),
+        dh,
+        dphi,
+        dtheta,
+        dpsi,
+        dp,
+        dq,
+        dr,
+    ], dtype=float)
+
+    return xdot
+
+
+# -----------------------------------------------------------------------------
+# 2. Nominal trim guess from existing phase trim data
+# -----------------------------------------------------------------------------
+
+def trim_state_guess(phase: str, lam: float, fuel_frac: float) -> tuple:
+    fc = FC[phase]
+    x0 = np.array([
+        fc["V"],
+        fc["alpha_trim_deg"],
+        0.0,                  # beta
+        fc["h"],
+        0.0,                  # phi
+        np.radians(fc["alpha_trim_deg"]),  # theta ≈ gamma + alpha, gamma≈0 initial
+        0.0,                  # psi
+        0.0, 0.0, 0.0         # p, q, r
+    ], dtype=float)
+
+    trim_ctrl = trim_ctrl_lookup_fast(phase, lam)
+
+    u0 = np.array([
+        np.radians(trim_ctrl["delta_e_trim_deg"]),
+        np.radians(trim_ctrl["delta_a_trim_deg"]),
+        np.radians(trim_ctrl["delta_r_trim_deg"]),
+        0.35,  # throttle initial guess
+    ], dtype=float)
+
+    return x0, u0
+
+
+# -----------------------------------------------------------------------------
+# 3. Trim solve
+# -----------------------------------------------------------------------------
+
+def solve_trim_nonlinear(phase: str, lam: float, fuel_frac: float = None) -> dict:
+    """
+    Solve a practical trim near the phase operating point.
+    Keeps h fixed and seeks near-equilibrium.
+    """
+    if fuel_frac is None:
+        fuel_frac = PHASE_FUEL_FRACTION[phase]
+
+    fc = FC[phase]
+    x_guess, u_guess = trim_state_guess(phase, lam, fuel_frac)
+
+    # Optimize variables:
+    # z = [V, alpha_deg, theta, de, throttle]
+    z0 = np.array([
+        x_guess[0],
+        x_guess[1],
+        x_guess[5],
+        u_guess[0],
+        u_guess[3],
+    ], dtype=float)
+
+    def unpack(z):
+        V, alpha_deg, theta, de, throttle = z
+        x = np.array([
+            V,
+            alpha_deg,
+            0.0,         # beta
+            fc["h"],     # fixed h for local trim
+            0.0,         # phi
+            theta,
+            0.0,         # psi
+            0.0, 0.0, 0.0
+        ], dtype=float)
+
+        u = np.array([
+            de,
+            0.0,
+            0.0,
+            throttle
+        ], dtype=float)
+        return x, u
+
+    def objective(z):
+        x, u = unpack(z)
+        xdot = plant6dof_step_like(x, u, phase, lam, fuel_frac)
+
+        # We want near equilibrium mainly in V, alpha, hdot, qdot, theta-q consistency
+        dV, dalpha, dbeta, dh, dphi, dtheta, dpsi, dp, dq, dr = xdot
+
+        cost = 0.0
+        cost += 10.0 * dV**2
+        cost += 20.0 * dalpha**2
+        cost += 10.0 * dh**2
+        cost += 30.0 * dq**2
+        cost += 5.0 * dp**2
+        cost += 5.0 * dr**2
+        cost += 2.0 * dbeta**2
+
+        # Soft anchoring near phase targets
+        cost += 0.02 * (x[0] - fc["V"])**2
+        cost += 0.02 * (x[1] - fc["alpha_trim_deg"])**2
+
+        # Small control preference
+        cost += 0.1 * u[0]**2
+        cost += 0.1 * (u[3] - 0.35)**2
+        return float(cost)
+
+    bounds = [
+        (max(20.0, fc["V"] - 10.0), min(90.0, fc["V"] + 10.0)),      # V
+        (-4.0, 12.0),                                                 # alpha_deg
+        (np.radians(-2.0), np.radians(15.0)),                         # theta
+        (np.radians(-20.0), np.radians(20.0)),                        # de
+        (0.0, 1.0),                                                   # throttle
+    ]
+
+    res = minimize(objective, z0, method="SLSQP", bounds=bounds, options={"maxiter": 200, "ftol": 1e-8})
+
+    x_trim, u_trim = unpack(res.x)
+    xdot_trim = plant6dof_step_like(x_trim, u_trim, phase, lam, fuel_frac)
+
+    return {
+        "success": bool(res.success),
+        "message": res.message,
+        "cost": float(res.fun),
+        "x_trim": x_trim,
+        "u_trim": u_trim,
+        "xdot_trim": xdot_trim,
+        "phase": phase,
+        "lam": lam,
+        "fuel_frac": fuel_frac,
+    }
+
+
+# -----------------------------------------------------------------------------
+# 4. Numerical Jacobians
+# -----------------------------------------------------------------------------
+
+def numerical_jacobian_x(f, x0, eps_vec):
+    n = len(x0)
+    y0 = f(x0)
+    m = len(y0)
+    J = np.zeros((m, n), dtype=float)
+
+    for i in range(n):
+        dx = np.zeros(n, dtype=float)
+        dx[i] = eps_vec[i]
+        yp = f(x0 + dx)
+        ym = f(x0 - dx)
+        J[:, i] = (yp - ym) / (2.0 * eps_vec[i])
+    return J
+
+def numerical_jacobian_u(f, u0, eps_vec):
+    n = len(u0)
+    y0 = f(u0)
+    m = len(y0)
+    J = np.zeros((m, n), dtype=float)
+
+    for i in range(n):
+        du = np.zeros(n, dtype=float)
+        du[i] = eps_vec[i]
+        yp = f(u0 + du)
+        ym = f(u0 - du)
+        J[:, i] = (yp - ym) / (2.0 * eps_vec[i])
+    return J
+
+
+# -----------------------------------------------------------------------------
+# 5. Extract longitudinal and lateral submodels
+# -----------------------------------------------------------------------------
+
+STATE_NAMES = ["V", "alpha_deg", "beta_deg", "h", "phi", "theta", "psi", "p", "q", "r"]
+CTRL_NAMES  = ["delta_e", "delta_a", "delta_r", "throttle"]
+
+def extract_submodels(A_full: np.ndarray, B_full: np.ndarray):
+    ix = {name: i for i, name in enumerate(STATE_NAMES)}
+    iu = {name: i for i, name in enumerate(CTRL_NAMES)}
+
+    # Longitudinal states / controls
+    s_lon = [ix["V"], ix["alpha_deg"], ix["q"], ix["theta"]]
+    c_lon = [iu["delta_e"], iu["throttle"]]
+
+    # Lateral states / controls
+    s_lat = [ix["beta_deg"], ix["p"], ix["r"], ix["phi"]]
+    c_lat = [iu["delta_a"], iu["delta_r"]]
+
+    A_lon = A_full[np.ix_(s_lon, s_lon)]
+    B_lon = B_full[np.ix_(s_lon, c_lon)]
+
+    A_lat = A_full[np.ix_(s_lat, s_lat)]
+    B_lat = B_full[np.ix_(s_lat, c_lat)]
+
+    return A_lon, B_lon, A_lat, B_lat
+
+
+# -----------------------------------------------------------------------------
+# 6. Build LPV grid of local linear models
+# -----------------------------------------------------------------------------
+
+LPV_MODELS = {}
+
+print("=" * 88)
+print(" Cell 12R — Nonlinear trim + numerical linearization from 11b-like plant")
+print("=" * 88)
+
+for phase in ["TC", "CL", "DS", "LD"]:
+    LPV_MODELS[phase] = {}
+
+    for lam in LAMBDA_VEC:
+        trim = solve_trim_nonlinear(phase, float(lam))
+
+        x0 = trim["x_trim"]
+        u0 = trim["u_trim"]
+        ff = trim["fuel_frac"]
+
+        eps_x = np.array([0.05, 0.05, 0.02, 0.5, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01], dtype=float)
+        eps_u = np.array([np.radians(0.25), np.radians(0.25), np.radians(0.25), 0.01], dtype=float)
+
+        fx = lambda xx: plant6dof_step_like(xx, u0, phase, float(lam), ff)
+        fu = lambda uu: plant6dof_step_like(x0, uu, phase, float(lam), ff)
+
+        A_full = numerical_jacobian_x(fx, x0, eps_x)
+        B_full = numerical_jacobian_u(fu, u0, eps_u)
+        A_lon, B_lon, A_lat, B_lat = extract_submodels(A_full, B_full)
+
+        LPV_MODELS[phase][float(lam)] = {
+            "trim": trim,
+            "A_full": A_full,
+            "B_full": B_full,
+            "A_lon": A_lon,
+            "B_lon": B_lon,
+            "A_lat": A_lat,
+            "B_lat": B_lat,
+        }
+
+        print(
+            f"{phase} λ={lam:.2f} | "
+            f"trim_ok={trim['success']} | "
+            f"cost={trim['cost']:.3e} | "
+            f"V*={x0[0]:.2f} | alpha*={x0[1]:.2f} | "
+            f"de*={np.degrees(u0[0]):.2f} deg | thr*={u0[3]:.3f}"
+        )
+
+print("\n✓ LPV_MODELS built from nonlinear plant.")
+print("  Next step: inspect A_lon/B_lon and A_lat/B_lat, then design local LQR gains.")

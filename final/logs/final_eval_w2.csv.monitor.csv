@@ -1,0 +1,5 @@
+#{"t_start": 1777647244.8832984, "env_id": "None"}
+r,l,t,phase,done_reason
+1923.114157,6583,3651.810515,TC,TC_to_CL_success
+-4153.756843,4318,3696.334243,DS,ground
+-260.623683,661,3703.464876,CL,CL_to_DS_success

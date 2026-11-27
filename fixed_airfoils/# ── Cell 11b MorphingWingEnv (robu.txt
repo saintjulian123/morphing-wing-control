@@ -1,0 +1,838 @@
+# ── Cell 11b: MorphingWingEnv (robust multi-phase training env) ─────
+import gymnasium as gym
+from gymnasium import spaces
+import numpy as np
+
+class MorphingWingEnv(gym.Env):
+    metadata = {"render_modes": []}
+    DT = 0.2
+
+    def __init__(self, phase=None, randomize_phase=True):
+        super().__init__()
+        self.fixed_phase = phase
+        self.randomize_phase = randomize_phase
+
+        # RL action = normalized incremental commands:
+        # [dV_ref, dh_ref, dgamma_ref, lambda_rl]
+        self.action_space = spaces.Box(
+            low=-1.0, high=1.0, shape=(4,), dtype=np.float32
+        )
+
+        # Observation layout:
+        # [eV, eh, ea,
+        #  Vn, alphan, betan, hn, p, q, r, qbar_n, CL_n, CD_n, Cmalpha_n,
+        #  fuel_frac, lam,
+        #  prev_a0, prev_a1, prev_a2, prev_a3,
+        #  phase_TC, phase_CL, phase_DS, phase_LD]
+        obs_low = np.array([
+            -2.0, -2.0, -2.0,       # trim-relative errors
+             0.0, -2.0, -2.0, 0.0,  # V, alpha, beta, h
+            -5.0, -5.0, -5.0,       # p, q, r
+             0.0, -5.0, -5.0, -5.0, # qbar, CL, CD, Cmalpha
+             0.0,  0.0,             # fuel_frac, lam
+            -1.0, -1.0, -1.0, -1.0, # previous action
+             0.0,  0.0,  0.0,  0.0  # one-hot phase
+        ], dtype=np.float32)
+
+        obs_high = np.array([
+             2.0,  2.0,  2.0,
+             2.0,  2.0,  2.0, 2.0,
+             5.0,  5.0,  5.0,
+             5.0,  5.0,  5.0,  5.0,
+             1.0,  1.0,
+             1.0,  1.0,  1.0,  1.0,
+             1.0,  1.0,  1.0,  1.0
+        ], dtype=np.float32)
+
+        self.observation_space = spaces.Box(
+            low=obs_low,
+            high=obs_high,
+            dtype=np.float32
+        )
+
+        self.MAX_STEPS = 500
+        self._stall_count = 0
+        self._prev_action = np.zeros(4, dtype=np.float32)
+
+        self.phase = "CL"
+        self._step_count = 0
+
+        # states
+        self._V = 0.0
+        self._alpha = 0.0
+        self._beta = 0.0
+        self._h = 0.0
+        self._phi = 0.0
+        self._theta = 0.0
+        self._psi = 0.0
+        self._p = self._q = self._r = 0.0
+        self._fuel_frac = 1.0
+        self._lam = 0.0
+
+        self._theta_ref = 0.0
+        self._phi_ref = 0.0
+        self._gamma_ref = 0.0
+        self._throttle = 0.3
+
+        self._trim = None
+
+    def _select_phase(self):
+        if self.fixed_phase is not None:
+            return self.fixed_phase
+        if self.randomize_phase:
+            return np.random.choice(PHASES, p=[0.20, 0.40, 0.20, 0.20])
+        return "CL"
+
+    def _set_trim(self, phase):
+        fc = FC[phase]
+        self.phase = phase
+        self._trim = {
+            "V": fc["V"],
+            "h": fc["h"],
+            "alpha_deg": fc["alpha_trim_deg"],
+            "fuel_frac": PHASE_FUEL_FRACTION[phase],
+        }
+
+        self._V = fc["V"] + np.random.uniform(-1.0, 1.0)
+        self._alpha = fc["alpha_trim_deg"] + np.random.uniform(-0.4, 0.4)
+        self._beta = np.random.uniform(-0.2, 0.2)
+        self._h = fc["h"] + np.random.uniform(-15.0, 15.0)
+
+        self._phi = 0.0
+        self._theta = np.radians(fc["alpha_trim_deg"])
+        self._psi = 0.0
+        self._p = self._q = self._r = 0.0
+
+        self._fuel_frac = PHASE_FUEL_FRACTION[phase]
+        self._lam = SAFE_LAM_DEFAULT[phase]
+        self._theta_ref = self._theta
+        self._phi_ref = 0.0
+        self._gamma_ref = 0.0
+        self._throttle = 0.3
+        self._step_count = 0
+        self._stall_count = 0
+        self._prev_action[:] = 0.0
+
+    
+    def _decode_action(self, action):
+        action = np.asarray(action, dtype=np.float32)
+        action = np.clip(action, -1.0, 1.0)
+
+        fc = FC[self.phase]
+
+        # keep lambda channel normalized the same way
+        lam_rl = float((action[3] + 1.0) / 2.0)
+
+        if self.phase == "TC":
+            # Takeoff + climb:
+            # RL should ask for modest climb-biased references, not descent.
+            dV = 2.0 * float(action[0])                  # small speed trim around takeoff/climb speed
+            dh = 20.0 * max(0.0, float(action[1]))       # upward bias only
+            dgamma_deg = 2.0 * max(0.0, float(action[2]))  # climb only
+
+            V_ref = np.clip(fc["V"] + dV, 30.0, 45.0)
+            h_ref = np.clip(self._h + dh, 50.0, 1500.0)
+            gamma_ref_deg = np.clip(dgamma_deg, 0.0, 2.0)
+
+        elif self.phase == "CL":
+            # Cruise:
+            # Small corrections only, mostly hold altitude and efficient flight.
+            dV = 2.0 * float(action[0])
+            dh = 25.0 * float(action[1])
+            dgamma_deg = 0.8 * float(action[2])
+
+            V_ref = np.clip(fc["V"] + dV, 50.0, 65.0)
+            h_ref = np.clip(fc["h"] + dh, 500.0, 5000.0)
+            gamma_ref_deg = np.clip(dgamma_deg, -0.8, 0.8)
+
+        elif self.phase == "DS":
+            # Descent:
+            # Bias toward controlled descent, not climb.
+            dV = 2.5 * float(action[0])
+            dh = 30.0 * min(0.0, float(action[1]))       # downward bias only
+            dgamma_deg = 2.0 * min(0.0, float(action[2]))  # descent only
+
+            V_ref = np.clip(fc["V"] + dV, 40.0, 60.0)
+            h_ref = np.clip(self._h + dh, 50.0, fc["h"] + 200.0)
+            gamma_ref_deg = np.clip(dgamma_deg, -2.0, 0.0)
+
+        elif self.phase == "LD":
+            # Landing / approach:
+            # Stabilized approach, small speed band, steady gentle descent.
+            dV = 1.5 * float(action[0])
+            dh = 15.0 * min(0.0, float(action[1]))       # downward bias only
+            dgamma_deg = 1.2 * min(0.0, float(action[2]))  # gentle descent only
+
+            V_ref = np.clip(fc["V"] + dV, 28.0, 40.0)
+            h_ref = np.clip(self._h + dh, 20.0, fc["h"] + 100.0)
+            gamma_ref_deg = np.clip(dgamma_deg, -1.5, 0.0)
+
+        else:
+            # fallback
+            lim = CMD_LIMITS[self.phase]
+            dV = float(action[0]) * lim["dV"]
+            dh = float(action[1]) * lim["dh"]
+            dgamma_deg = float(action[2]) * lim["dgamma_deg"]
+
+            V_ref = np.clip(fc["V"] + dV, 22.0, 85.0)
+            h_ref = np.clip(fc["h"] + dh, 50.0, 5000.0)
+            gamma_ref_deg = np.clip(dgamma_deg, -6.0, 8.0)
+
+        return V_ref, h_ref, gamma_ref_deg, lam_rl
+
+    def _lqr_step(self, theta_ref: float, phi_ref: float, lam: float) -> dict:
+        """
+        Gain-scheduled inner-loop tracking:
+        [theta_ref, phi_ref] -> [delta_e, delta_a, delta_r]
+        """
+        gains = LQR_GAINS[self.phase]
+        a0 = np.radians(FC[self.phase]["alpha_trim_deg"])
+        V0 = FC[self.phase]["V"]
+
+        # Current body-axis approximation from V, alpha, beta
+        u_b = self._V * np.cos(np.radians(self._alpha)) * np.cos(np.radians(self._beta))
+        v_b = self._V * np.sin(np.radians(self._beta))
+        w_b = self._V * np.sin(np.radians(self._alpha)) * np.cos(np.radians(self._beta))
+
+        # Longitudinal state [u, w, q, theta]
+        x_lon = np.array([u_b, w_b, self._q, self._theta], dtype=float)
+
+        # Reference longitudinal state
+        u_ref = V0 * np.cos(a0)
+        w_ref = V0 * np.sin(a0)
+
+        x_lon_ref = np.array([
+            x_lon[0],
+            x_lon[1],
+            0.0,
+            theta_ref
+        ], dtype=float)
+        # Lateral-directional state [v, p, r, phi]
+        x_lat = np.array([v_b, self._p, self._r, self._phi], dtype=float)
+        x_lat_ref = np.array([0.0, 0.0, 0.0, phi_ref], dtype=float)
+
+        ctrl = lqr_control(
+            gains, lam,
+            x_lon, x_lon_ref,
+            x_lat, x_lat_ref
+        )
+
+        return {
+            "delta_e": float(ctrl["delta_e"]),
+            "delta_a": float(ctrl["delta_a"]),
+            "delta_r": float(ctrl["delta_r"]),
+        }
+
+    def _obs(self, aero, derivs):
+        fc = self._trim
+
+        eV = (self._V - fc["V"]) / max(fc["V"], 1.0)
+        eh = (self._h - fc["h"]) / 500.0
+        ea = (self._alpha - fc["alpha_deg"]) / 10.0
+
+        rho, _, _, _ = isa_atmosphere(self._h)
+        qbar = 0.5 * rho * self._V**2
+
+        obs = np.array([
+            eV, eh, ea,
+            self._V / 80.0,
+            self._alpha / 20.0,
+            self._beta / 20.0,
+            self._h / 5000.0,
+            self._p, self._q, self._r,
+            qbar / 2000.0,
+            aero["CL"] / 2.5,
+            aero["CD"] / 0.5,
+            derivs["Cmalpha"] / 2.0,
+            self._fuel_frac,
+            self._lam,
+            self._prev_action[0], self._prev_action[1],
+            self._prev_action[2], self._prev_action[3],
+            *PHASE_TO_ONEHOT[self.phase]
+        ], dtype=np.float32)
+
+        # Guard: catch any future mismatch immediately
+        if obs.shape != self.observation_space.shape:
+            raise ValueError(
+                f"Observation shape mismatch: obs={obs.shape}, "
+                f"space={self.observation_space.shape}"
+            )
+
+        return np.clip(obs, self.observation_space.low, self.observation_space.high)
+    #ksk
+    def _reward(self, aero, derivs, dm_dt, lam_clipped, J_val, action,
+                sat_e=False, sat_a=False, sat_r=False):
+        fc = self._trim
+
+        # ------------------------------------------------------------------
+        # Common normalized tracking terms
+        # ------------------------------------------------------------------
+        eV = abs(self._V - fc["V"]) / max(fc["V"], 1.0)
+        eh = abs(self._h - fc["h"]) / 500.0
+        ealpha = abs(self._alpha - fc["alpha_deg"]) / 8.0
+
+        alpha_hi = max(0.0, (self._alpha - 12.0) / 4.0)
+        alpha_lo = max(0.0, (-4.0 - self._alpha) / 2.0)
+
+        smooth = float(np.mean((action - self._prev_action) ** 2))
+        instab = max(0.0, derivs["Cmalpha"]) + max(0.0, derivs["Cnbeta"])
+
+        low_alt_pen = 0.0
+        if self._h < 150.0:
+            z = (150.0 - self._h) / 150.0
+            low_alt_pen += 1.5 * z * z
+
+        sat_pen = 0.0
+        sat_pen += 1.2 if sat_e else 0.0
+        sat_pen += 0.4 if sat_a else 0.0
+        sat_pen += 0.4 if sat_r else 0.0
+
+        pitch_pen = abs(np.degrees(self._theta)) / 20.0
+        roll_pen  = abs(np.degrees(self._phi)) / 25.0
+
+        # Vertical-speed approximation from current body state
+        alpha_rad = np.radians(self._alpha)
+        beta_rad = np.radians(self._beta)
+
+        u_b = self._V * np.cos(alpha_rad) * np.cos(beta_rad)
+        v_b = self._V * np.sin(beta_rad)
+        w_b = self._V * np.sin(alpha_rad) * np.cos(beta_rad)
+
+        dh_dt = (
+            u_b * np.sin(self._theta)
+            - v_b * np.sin(self._phi) * np.cos(self._theta)
+            - w_b * np.cos(self._phi) * np.cos(self._theta)
+        )
+
+        # ------------------------------------------------------------------
+        # Phase-specific objective
+        # ------------------------------------------------------------------
+        phase_reward = 0.0
+
+        if self.phase == "TC":
+            # Takeoff + climb:
+            # reward climb progress, safe speed, safe alpha, modest efficiency
+            climb_rate = np.clip(dh_dt / 8.0, -2.0, 2.0)         # positive is good
+            speed_pen = abs(self._V - fc["V"]) / 12.0
+            alpha_band_pen = abs(self._alpha - fc["alpha_deg"]) / 6.0
+
+            phase_reward = (
+                1.6 * climb_rate
+                + 0.20 * np.clip(aero["LD"] / 10.0, 0.0, 2.0)
+                - 1.4 * speed_pen
+                - 1.2 * alpha_band_pen
+                - 3.0 * max(0.0, -dh_dt / 5.0)   # extra penalty if failing to climb
+                - 4.0 * max(0.0, (50.0 - self._h) / 50.0)
+                - 6.0 * max(0.0, (28.0 - self._V) / 8.0)
+            )
+
+        elif self.phase == "CL":
+            # Cruise:
+            # reward high L/D, hold speed and altitude, moderate fuel use
+            phase_reward = (
+                1.8 * np.clip(aero["LD"] / 12.0, -1.0, 2.0)
+                - 1.8 * eV
+                - 2.2 * eh
+                - 0.8 * ealpha
+                - 6.0 * dm_dt
+            )
+
+        elif self.phase == "DS":
+            # Descent:
+            # reward controlled descent, not cruise-altitude hold
+            descent_rate = np.clip((-dh_dt) / 6.0, -2.0, 2.0)    # positive if descending
+            speed_pen = abs(self._V - fc["V"]) / 12.0
+            alpha_band_pen = abs(self._alpha - fc["alpha_deg"]) / 6.0
+
+            phase_reward = (
+                1.2 * descent_rate
+                + 0.15 * np.clip(aero["LD"] / 10.0, 0.0, 2.0)
+                - 1.2 * speed_pen
+                - 1.0 * alpha_band_pen
+                - 2.5 * max(0.0, dh_dt / 5.0)    # penalize climbing during descent
+                - 3.0 * max(0.0, (30.0 - self._V) / 8.0)
+                - 3.0 * dm_dt
+            )
+
+        elif self.phase == "LD":
+            # Landing / approach:
+            # reward stabilized approach, approach speed, gentle descent
+            descent_rate = np.clip((-dh_dt) / 5.0, -2.0, 2.0)
+            speed_pen = abs(self._V - fc["V"]) / 8.0
+            alpha_band_pen = abs(self._alpha - fc["alpha_deg"]) / 5.0
+            low_alt_pen = max(0.0, (40.0 - self._h) / 40.0)
+
+            phase_reward = (
+                1.0 * descent_rate
+                - 1.8 * speed_pen
+                - 1.4 * alpha_band_pen
+                - 1.2 * abs(np.degrees(self._theta)) / 15.0
+                - 0.6 * abs(np.degrees(self._phi)) / 20.0
+                - 3.0 * low_alt_pen
+                - 2.0 * dm_dt
+            )
+
+        # ------------------------------------------------------------------
+        # Common safety / control penalties
+        # ------------------------------------------------------------------
+        ground_pen = 0.0
+        if self._h < 200.0:
+            z = (200.0 - self._h) / 200.0
+            ground_pen -= 1.0 * z * z
+        if self._h < 80.0:
+            z2 = (80.0 - self._h) / 80.0
+            ground_pen -= 2.0 * z2 * z2
+
+        r = (
+            phase_reward
+            - 1.2 * alpha_hi
+            - 1.2 * alpha_lo
+            - 0.20 * smooth
+            - 1.2 * instab
+            - sat_pen
+            - 0.8 * pitch_pen
+            - 0.5 * roll_pen
+            - low_alt_pen
+            + ground_pen
+        )
+
+        if lam_clipped:
+            r -= 1.0
+
+        if np.isfinite(J_val):
+            r += 0.03 * (-J_val)
+
+        return float(r)
+
+    
+    def _is_terminated(self):
+        # Always-fatal conditions
+        if self._fuel_frac < 0.05:
+            return True, "fuel_reserve"
+        if self._alpha > 16.0:
+            return True, "stall"
+        if self._alpha < -7.0:
+            return True, "deep_negative_alpha"
+        if self._V < 24.0:
+            return True, "vstall"
+
+        # ---------------- Phase-aware limits ----------------
+        if self.phase == "TC":
+            # Takeoff + climb:
+            # allow more nose-up attitude, but do not allow settling back too low
+            if self._h < 35.0:
+                return True, "ground"
+            if abs(self._phi) > np.radians(45.0):
+                return True, "roll_attitude_limit"
+            if self._theta > np.radians(30.0):
+                return True, "pitch_attitude_limit"
+            if self._theta < np.radians(-12.0):
+                return True, "pitch_attitude_limit"
+
+        elif self.phase == "CL":
+            # Cruise:
+            # strictest attitude limits
+            if self._h < 100.0:
+                return True, "ground"
+            if abs(self._phi) > np.radians(35.0):
+                return True, "roll_attitude_limit"
+            if abs(self._theta) > np.radians(25.0):
+                return True, "pitch_attitude_limit"
+
+        elif self.phase == "DS":
+            # Descent:
+            # allow somewhat more nose-down than cruise
+            if self._h < 50.0:
+                return True, "ground"
+            if abs(self._phi) > np.radians(40.0):
+                return True, "roll_attitude_limit"
+            if self._theta > np.radians(20.0):
+                return True, "pitch_attitude_limit"
+            if self._theta < np.radians(-30.0):
+                return True, "pitch_attitude_limit"
+
+        elif self.phase == "LD":
+            # Landing / approach:
+            # must allow low altitude, but keep roll tighter
+            if self._h < 20.0:
+                return True, "ground"
+            if abs(self._phi) > np.radians(30.0):
+                return True, "roll_attitude_limit"
+            if self._theta > np.radians(20.0):
+                return True, "pitch_attitude_limit"
+            if self._theta < np.radians(-20.0):
+                return True, "pitch_attitude_limit"
+
+        else:
+            # Fallback generic logic
+            if self._h < 35.0:
+                return True, "ground"
+            if abs(self._theta) > np.radians(35.0):
+                return True, "pitch_attitude_limit"
+            if abs(self._phi) > np.radians(45.0):
+                return True, "roll_attitude_limit"
+
+        return False, ""
+
+    def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
+        phase = self._select_phase()
+        self._set_trim(phase)
+        aero = aero_lookup_fast(self.phase, self._lam, self._alpha, self._beta)
+        derivs = deriv_lookup_fast(self.phase, self._lam)
+        return self._obs(aero, derivs), {}
+
+    def step(self, action):
+        # 1. Decode RL action
+        action = np.asarray(action, dtype=np.float32)
+        action = np.clip(action, -1.0, 1.0)
+
+        V_ref, h_ref, gamma_ref_deg, lam_rl = self._decode_action(action)
+        lam_rl_raw = lam_rl
+
+        # 2. Filter lambda (physics-constrained)
+        lam_ref, J_val, lam_clipped = rl_physics_filter(lam_rl, self.phase, CONSTRAINTS[self.phase])
+        self._lam = snap_lam_to_grid(lam_ref)
+        lam_rl_raw = lam_rl
+
+        lam_ref, J_val, lam_clipped = rl_physics_filter(
+            lam_rl, self.phase, CONSTRAINTS[self.phase]
+        )
+
+        # extra phase-safe clipping from your LPV validity map
+        lam_lo, lam_hi = SAFE_LAM_BOUNDS[self.phase]
+        lam_ref = float(np.clip(lam_ref, lam_lo, lam_hi))
+
+       
+        rec = LPV_LQR_GAINS[self.phase][(self._lam)] 
+        
+        # 3. Compute reference angles for inner loop
+        V_err = V_ref - self._V
+        h_err = h_ref - self._h
+        gamma_ref = np.radians(gamma_ref_deg)
+
+        alpha_rad = np.radians(self._alpha)
+        self._theta_ref = np.clip(gamma_ref + alpha_rad, np.radians(-8.0), np.radians(18.0))
+        self._phi_ref = 0.0
+
+        # 4. Estimate throttle using fast aero lookup (before full aero)
+        aero_est = aero_lookup_fast(self.phase, self._lam, self._alpha, self._beta)
+        drag_force_est = aero_est["CD"] * 0.5 * isa_atmosphere(self._h)[0] * self._V**2 * GEO["S"]
+        trim_thr = float(rec["trim"]["u_trim"][3])
+        THROTTLE_BOUNDS = {
+            "TC": (0.50, 1.00),
+            "CL": (0.10, 0.95),
+            "DS": (0.00, 0.35),
+            "LD": (0.10, 0.70),
+        }
+        lo_thr, hi_thr = THROTTLE_BOUNDS[self.phase]
+        throttle_cmd = trim_thr + 0.01 * V_err + 0.0005 * h_err
+        self._throttle = float(np.clip(throttle_cmd, lo_thr, hi_thr))
+        dm_dt = fuel_burn_calibrated(self._throttle, self.phase)
+
+        # 5. LQR inner-loop control with trim feed-forward (LPV)
+        
+        trim_ctrl = trim_ctrl_lookup_fast(self.phase, self._lam)
+
+        # Build full state vector
+        x = np.array([
+            self._V,
+            self._alpha,
+            self._beta,
+            self._h,
+            self._phi,
+            self._theta,
+            self._psi,
+            self._p,
+            self._q,
+            self._r,
+        ], dtype=float)
+
+        x_ref = rec["trim"]["x_trim"].copy()
+        x_ref[4] = self._phi_ref
+        x_ref[5] = self._theta_ref
+
+        u_trim = rec["trim"]["u_trim"].copy()
+
+        # Convert states to controller coordinates
+        x_lon = np.array([x[0], np.radians(x[1]), x[8], x[5]])
+        x_lon_ref = np.array([x_ref[0], np.radians(x_ref[1]), 0.0, x_ref[5]])
+
+        x_lat = np.array([np.radians(x[2]), x[7], x[9], x[4]])
+        x_lat_ref = np.array([0.0, 0.0, 0.0, x_ref[4]])
+
+        # Start from trim feed-forward
+        delta_e_cmd = np.radians(trim_ctrl["delta_e_trim_deg"])
+        delta_a_cmd = np.radians(trim_ctrl["delta_a_trim_deg"])
+        delta_r_cmd = np.radians(trim_ctrl["delta_r_trim_deg"])
+
+        # Longitudinal correction
+        if rec["K_lon"] is not None:
+            e_lon = x_lon - x_lon_ref
+            e_lon[0] = np.clip(e_lon[0], -5.0, 5.0)
+            e_lon[1] = np.clip(e_lon[1], -np.radians(3.0), np.radians(3.0))
+            e_lon[2] = np.clip(e_lon[2], -0.3, 0.3)
+            e_lon[3] = np.clip(e_lon[3], -np.radians(8.0), np.radians(8.0))
+
+            gain_scale = {
+                "TC": 0.10,
+                "CL": 0.40,
+                "DS": 0.10,
+                "LD": 0.90,
+            }[self.phase]
+            du_lon = -gain_scale*(rec["K_lon"] @ e_lon)
+            if self.phase == "TC":
+                du_lon[0]*=0.25
+            delta_e_cmd += du_lon[0]
+
+        # Lateral correction
+        if rec["K_lat"] is not None:
+            e_lat = x_lat - x_lat_ref
+            e_lat[0] = np.clip(e_lat[0], -np.radians(3.0), np.radians(3.0))
+            e_lat[1] = np.clip(e_lat[1], -0.25, 0.25)
+            e_lat[2] = np.clip(e_lat[2], -0.25, 0.25)
+            e_lat[3] = np.clip(e_lat[3], -np.radians(8.0), np.radians(8.0))
+
+            du_lat = -(rec["K_lat"] @ e_lat)
+            delta_a_cmd += du_lat[0]
+            delta_r_cmd += du_lat[1]
+
+        delta_e_sat = float(np.clip(delta_e_cmd, np.radians(-12.0), np.radians(12.0)))
+        delta_a_sat = float(np.clip(delta_a_cmd, np.radians(-10.0), np.radians(10.0)))
+        delta_r_sat = float(np.clip(delta_r_cmd, np.radians(-12.0), np.radians(12.0)))
+
+        sat_e = abs(delta_e_cmd - delta_e_sat) > np.radians(0.25)
+        sat_a = abs(delta_a_cmd - delta_a_sat) > np.radians(0.25)
+        sat_r = abs(delta_r_cmd - delta_r_sat) > np.radians(0.25)
+
+        ctrl = {
+            "delta_e": delta_e_sat,
+            "delta_a": delta_a_sat,
+            "delta_r": delta_r_sat,
+        }
+
+        # 6. Full aero coefficients (with control deflections)
+        aero = aero_coeffs_full(
+            path=self.phase,
+            lam=self._lam,
+            alpha_deg=self._alpha,
+            beta_deg=self._beta,
+            p=self._p,
+            q=self._q,
+            r=self._r,
+            V=self._V,
+            h=self._h,
+            de=ctrl["delta_e"],
+            da=ctrl["delta_a"],
+            dr=ctrl["delta_r"],
+        )
+
+        # 7. 6DOF plant update using the full aero
+        try:
+            rho, _, _, _ = isa_atmosphere(self._h)
+            qbar = 0.5 * rho * self._V**2
+            m = compute_mass(self._fuel_frac)
+            inert = compute_inertia(self._fuel_frac)
+
+            S    = GEO["S"]
+            b    = GEO["b"]
+            cbar = GEO["cbar"]
+            g    = 9.80665
+
+            alpha_rad = np.radians(self._alpha)
+            beta_rad  = np.radians(self._beta)
+
+            # Aero forces & moments from full model
+            L  = aero["CL"] * qbar * S
+            D  = aero["CD"] * qbar * S
+            Fy = aero["CY"] * qbar * S
+
+            Fx_aero = -D * np.cos(alpha_rad) + L * np.sin(alpha_rad)
+            Fz_aero = -L * np.cos(alpha_rad) - D * np.sin(alpha_rad)
+
+            T = compute_thrust(self._throttle, self._V, self._h)
+
+            Mx = aero["Cl"] * qbar * S * b
+            My = aero["CM"] * qbar * S * cbar
+            Mz = aero["Cn"] * qbar * S * b
+
+            sphi = np.sin(self._phi);  cphi = np.cos(self._phi)
+            sthe = np.sin(self._theta); cthe = np.cos(self._theta)
+
+            Fx = Fx_aero + T - m * g * sthe
+            Fy = Fy       + m * g * cthe * sphi
+            Fz = Fz_aero  + m * g * cthe * cphi
+
+            Ixx = inert["Ixx"]
+            Iyy = inert["Iyy"]
+            Izz = inert["Izz"]
+            Ixz = abs(inert["Ixz"])
+            Gam = Ixx * Izz - Ixz**2
+
+            u = self._V * np.cos(alpha_rad) * np.cos(beta_rad)
+            v = self._V * np.sin(beta_rad)
+            w = self._V * np.sin(alpha_rad) * np.cos(beta_rad)
+            p, q, r = self._p, self._q, self._r
+
+            du = Fx / m - q * w + r * v
+            dv = Fy / m - r * u + p * w
+            dw = Fz / m - p * v + q * u
+
+            dp = (Izz * (Mx - (Izz - Iyy) * q * r) +
+                  Ixz * (Mz - (Iyy - Ixx) * p * q)) / max(Gam, 1e-6)
+            dq = (My - (Ixx - Izz) * r * p - Ixz * (p**2 - r**2)) / max(Iyy, 1e-6)
+            dr_ = (Ixx * (Mz - (Iyy - Ixx) * p * q) +
+                   Ixz * (Mx - (Izz - Iyy) * q * r)) / max(Gam, 1e-6)
+
+            dphi   = p + (q * sphi + r * cphi) * np.tan(np.clip(self._theta, -1.2, 1.2))
+            dtheta = q * cphi - r * sphi
+            dpsi   = (q * sphi + r * cphi) / max(cthe, 0.05)
+
+            dh = u * sthe - v * sphi * cthe - w * cphi * cthe
+
+            dt = self.DT
+            u2 = u + du * dt
+            v2 = v + dv * dt
+            w2 = w + dw * dt
+
+            self._V     = float(np.sqrt(u2**2 + v2**2 + w2**2))
+            self._alpha = float(np.degrees(np.arctan2(w2, max(u2, 1e-6))))
+            self._beta  = float(np.degrees(np.arcsin(np.clip(v2 / max(self._V, 1e-6), -1.0, 1.0))))
+
+            dp  = float(np.clip(dp,  -15.0, 15.0))
+            dq  = float(np.clip(dq,  -15.0, 15.0))
+            dr_ = float(np.clip(dr_, -15.0, 15.0))
+
+            self._p     += dp  * dt
+            self._q     += dq  * dt
+            self._r     += dr_ * dt
+            self._phi   += dphi   * dt
+            self._theta += dtheta * dt
+            self._psi   += dpsi   * dt
+            self._h     += dh  * dt
+
+        except Exception as e:
+            print(f"[6DOF WARNING] Integration exception at step {self._step_count}: {e}")
+            dm_dt = fuel_burn_calibrated(self._throttle, self.phase)
+
+        # Post-integration safety clamps
+        self._h     = max(self._h, 0.0)
+        self._V     = float(np.clip(self._V,     15.0,  100.0))
+        self._alpha = float(np.clip(self._alpha, -6.0,   16.0))
+        self._beta  = float(np.clip(self._beta,  -20.0,  20.0))
+        self._p     = float(np.clip(self._p,      -5.0,   5.0))
+        self._q     = float(np.clip(self._q,      -5.0,   5.0))
+        self._r     = float(np.clip(self._r,      -5.0,   5.0))
+
+        # Update fuel and step counter
+        self._step_count += 1
+        self._fuel_frac = float(np.clip(self._fuel_frac - dm_dt * self.DT / 120.0, 0.0, 1.0))
+
+        # Re-compute aero/derivs for observation and reward (fast lookup sufficient)
+        aero_obs = aero_lookup_fast(self.phase, self._lam, self._alpha, self._beta)
+        derivs   = deriv_lookup_fast(self.phase, self._lam)
+
+        reward = self._reward(
+            aero_obs, derivs, dm_dt, lam_clipped, J_val, action,
+            sat_e=sat_e, sat_a=sat_a, sat_r=sat_r
+        )
+        terminated, reason = self._is_terminated()
+        truncated = self._step_count >= self.MAX_STEPS
+
+        obs = self._obs(aero_obs, derivs)
+        info = {
+            "phase":              self.phase,
+            "lam":                self._lam,
+            "lam_rl":             lam_rl_raw,
+            "J_val":              J_val,
+            "lam_clipped":        lam_clipped,
+            "L_over_D":           aero_obs["LD"],
+            "CL":                 aero_obs["CL"],
+            "CD":                 aero_obs["CD"],
+            "Cmalpha":            derivs["Cmalpha"],
+            "Cmq":                derivs["Cmq"],
+            "Kn":                 derivs["Kn"],
+            "fuel_frac":          self._fuel_frac,
+            "fuel_burn_kgps":     dm_dt,
+            "alpha_deg":          self._alpha,
+            "beta_deg":           self._beta,
+            "theta_deg":          np.degrees(self._theta),
+            "phi_deg":            np.degrees(self._phi),
+            "p":                  self._p,
+            "q":                  self._q,
+            "r":                  self._r,
+            "p_hat":              aero.get("p_hat", np.nan),
+            "q_hat":              aero.get("q_hat", np.nan),
+            "r_hat":              aero.get("r_hat", np.nan),
+            "CY":                 aero["CY"],
+            "CM":                 aero["CM"],
+            "Cl":                 aero["Cl"],
+            "Cn":                 aero["Cn"],
+            "delta_e_trim_deg":   trim_ctrl["delta_e_trim_deg"],
+            "delta_e_cmd_deg":    np.degrees(delta_e_cmd),
+            "delta_a_cmd_deg":    np.degrees(delta_a_cmd),
+            "delta_r_cmd_deg":    np.degrees(delta_r_cmd),
+            "delta_e_deg":        np.degrees(delta_e_sat),
+            "delta_a_deg":        np.degrees(delta_a_sat),
+            "delta_r_deg":        np.degrees(delta_r_sat),
+            "sat_e":              sat_e,
+            "sat_a":              sat_a,
+            "sat_r":              sat_r,
+            "done_reason":        reason if terminated else ("timeout" if truncated else ""),
+        }
+
+        self._prev_action = action.copy()
+        return obs, reward, terminated, truncated, info
+
+
+# ── Cell 11b smoke test / env validation ────────────────────────────
+from stable_baselines3.common.env_checker import check_env
+
+print("\n[ENV CHECK] Building multi-phase MorphingWingEnv...")
+env = MorphingWingEnv(phase=None, randomize_phase=True)
+
+# Confirm shapes match before handing to SB3
+obs, _ = env.reset()
+print("obs.shape   =", obs.shape)
+print("space.shape =", env.observation_space.shape)
+assert obs.shape == env.observation_space.shape, "Shape mismatch — fix before proceeding!"
+
+print("[ENV CHECK] Running SB3 env checker...")
+check_env(env, warn=True)
+print("[ENV CHECK] SB3 env checker passed.")
+
+print("\n[ENV CHECK] Reset/step smoke test across random phases...")
+for i in range(8):
+    obs, info = env.reset()
+    print(f"\nEpisode {i+1}")
+    print(f"  phase={env.phase}")
+    print(f"  obs shape={obs.shape}")
+    print(f"  initial state: V={env._V:.2f}, h={env._h:.2f}, "
+          f"alpha={env._alpha:.2f}, fuel_frac={env._fuel_frac:.3f}, λ={env._lam:.3f}")
+
+    for k in range(3):
+        act = env.action_space.sample()
+        obs, rew, terminated, truncated, info = env.step(act)
+        print(
+            f"    step {k+1}: "
+            f"reward={rew:+.4f}, "
+            f"V={env._V:.2f}, h={env._h:.2f}, alpha={env._alpha:.2f}, "
+            f"λ={info['lam']:.3f}, L/D={info['L_over_D']:.2f}, "
+            f"de_trim={info['delta_e_trim_deg']:.2f}, "
+            f"de_cmd={info['delta_e_cmd_deg']:.2f}, "
+            f"de_sat={info['delta_e_deg']:.2f}, "
+            f"sat_e={info['sat_e']}, "
+            f"fuel={info['fuel_burn_kgps']:.5f} kg/s, "
+            f"done_reason='{info['done_reason']}'"
+        )
+        if terminated or truncated:
+            print("    episode ended early.")
+            break
+
+print("\n[ENV CHECK] Manual phase spot-check...")
+for _phase in PHASES:
+    env_fixed = MorphingWingEnv(phase=_phase, randomize_phase=False)
+    obs, _ = env_fixed.reset()
+    print(f"  {_phase}: obs shape={obs.shape}, "
+          f"V0={env_fixed._V:.2f}, h0={env_fixed._h:.2f}, "
+          f"alpha0={env_fixed._alpha:.2f}, λ0={env_fixed._lam:.2f}")

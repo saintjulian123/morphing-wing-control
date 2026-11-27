@@ -1,0 +1,244 @@
+# ── Cell 12Re: Nonlinear closed-loop test using redesigned LPV LQR ───────────
+import numpy as np
+import pandas as pd
+
+# -----------------------------------------------------------------------------
+# 1. Controller application using redesigned gains
+# -----------------------------------------------------------------------------
+
+def apply_lpv_lqr_control(x, phase, lam, x_ref=None, u_trim=None):
+    """
+    Full-state nonlinear control law using redesigned local LPV LQR gains.
+
+    State x:
+        [V, alpha_deg, beta_deg, h, phi, theta, psi, p, q, r]
+
+    Reference x_ref:
+        same shape as x, defaults to trim state
+
+    u_trim:
+        [de, da, dr, throttle], defaults to trim control
+
+    Returns:
+        u_cmd, debug_dict
+    """
+    rec = LPV_LQR_GAINS[phase][float(lam)]
+    trim = rec["trim"]
+
+    # Phase-specific softening for combined nonlinear tests
+    lon_gain_scale = {
+        "TC": 1.00,
+        "CL": 0.55,
+        "DS": 1.00,
+        "LD": 1.00,
+    }
+
+    lon_err_clip = {
+        "TC": {"V": 5.0, "alpha_deg": 4.0, "q": 0.5, "theta_deg": 10.0},
+        "CL": {"V": 3.0, "alpha_deg": 2.5, "q": 0.25, "theta_deg": 6.0},
+        "DS": {"V": 5.0, "alpha_deg": 4.0, "q": 0.5, "theta_deg": 10.0},
+        "LD": {"V": 5.0, "alpha_deg": 4.0, "q": 0.5, "theta_deg": 10.0},
+    }
+
+    if x_ref is None:
+        x_ref = trim["x_trim"].copy()
+    if u_trim is None:
+        u_trim = trim["u_trim"].copy()
+
+    # Subsystem states
+    # Longitudinal: [V, alpha_rad, q, theta]
+    x_lon = np.array([x[0], np.radians(x[1]), x[8], x[5]], dtype=float)
+    x_lon_ref = np.array([x_ref[0], np.radians(x_ref[1]), 0.0, x_ref[5]], dtype=float)
+
+    # Lateral: [beta_rad, p, r, phi]
+    x_lat = np.array([np.radians(x[2]), x[7], x[9], x[4]], dtype=float)
+    x_lat_ref = np.array([0.0, 0.0, 0.0, x_ref[4]], dtype=float)
+
+    # Control defaults = trim
+    de_cmd = u_trim[0]
+    da_cmd = u_trim[1]
+    dr_cmd = u_trim[2]
+    th_cmd = u_trim[3]
+
+    # Longitudinal LQR
+    if rec["K_lon"] is not None:
+        e_lon = x_lon - x_lon_ref
+        clips = lon_err_clip[phase]
+
+        # keep controller local
+        e_lon[0] = np.clip(e_lon[0], -clips["V"], clips["V"])                       # V
+        e_lon[1] = np.clip(
+            e_lon[1],
+            -np.radians(clips["alpha_deg"]),
+            np.radians(clips["alpha_deg"])
+        )
+        e_lon[2] = np.clip(e_lon[2], -clips["q"], clips["q"])                       # q
+        e_lon[3] = np.clip(
+            e_lon[3],
+            -np.radians(clips["theta_deg"]),
+            np.radians(clips["theta_deg"])
+        )  # theta
+
+        du_lon = -lon_gain_scale[phase] * (rec["K_lon"] @ e_lon)
+        de_cmd = float(u_trim[0] + du_lon[0])
+        th_cmd = float(u_trim[3])   # hold trim throttle for now
+    else:
+        e_lon = np.zeros(4)
+
+    # Lateral LQR
+    if rec["K_lat"] is not None:
+        e_lat = x_lat - x_lat_ref
+
+        e_lat[0] = np.clip(e_lat[0], -np.radians(3.0), np.radians(3.0))   # beta_rad
+        e_lat[1] = np.clip(e_lat[1], -0.25, 0.25)                         # p
+        e_lat[2] = np.clip(e_lat[2], -0.25, 0.25)                         # r
+        e_lat[3] = np.clip(e_lat[3], -np.radians(8.0), np.radians(8.0))   # phi
+        du_lat = -rec["K_lat"] @ e_lat
+        da_cmd = float(u_trim[1] + du_lat[0])
+        dr_cmd = float(u_trim[2] + du_lat[1])
+    else:
+        e_lat = np.zeros(4)
+
+    # Actuator limits
+    de_lim_deg = {
+        "TC": 12.0,
+        "CL": 8.0,
+        "DS": 12.0,
+        "LD": 12.0,
+    }[phase]
+    de_sat = float(np.clip(de_cmd, np.radians(-de_lim_deg), np.radians(de_lim_deg)))
+    da_sat = float(np.clip(da_cmd, np.radians(-10.0), np.radians(10.0)))
+    dr_sat = float(np.clip(dr_cmd, np.radians(-12.0), np.radians(12.0)))
+    th_sat = float(np.clip(th_cmd, 0.0, 1.0))
+
+    dbg = {
+        "x_lon": x_lon,
+        "x_lon_ref": x_lon_ref,
+        "x_lat": x_lat,
+        "x_lat_ref": x_lat_ref,
+        "e_lon": e_lon,
+        "e_lat": e_lat,
+        "de_cmd_deg": np.degrees(de_cmd),
+        "da_cmd_deg": np.degrees(da_cmd),
+        "dr_cmd_deg": np.degrees(dr_cmd),
+        "de_deg": np.degrees(de_sat),
+        "da_deg": np.degrees(da_sat),
+        "dr_deg": np.degrees(dr_sat),
+        "throttle": th_sat,
+        "sat_e": abs(de_cmd - de_sat) > np.radians(0.25),
+        "sat_a": abs(da_cmd - da_sat) > np.radians(0.25),
+        "sat_r": abs(dr_cmd - dr_sat) > np.radians(0.25),
+    }
+
+    u_cmd = np.array([de_sat, da_sat, dr_sat, th_sat], dtype=float)
+    return u_cmd, dbg
+
+
+# -----------------------------------------------------------------------------
+# 2. One-step integrator using the same nonlinear plant derivative
+# -----------------------------------------------------------------------------
+
+def integrate_plant_one_step(x, u_cmd, phase, lam, fuel_frac, dt=0.2):
+    xdot = plant6dof_step_like(x, u_cmd, phase, lam, fuel_frac)
+    x_next = x + dt * xdot
+
+    # Basic safety / consistency clamps (like env-style guards)
+    x_next = x_next.astype(float)
+    x_next[0] = np.clip(x_next[0], 15.0, 100.0)    # V
+    x_next[1] = np.clip(x_next[1], -6.0, 16.0)     # alpha_deg
+    x_next[2] = np.clip(x_next[2], -20.0, 20.0)    # beta_deg
+    x_next[3] = max(x_next[3], 0.0)                # h
+    x_next[7] = np.clip(x_next[7], -5.0, 5.0)      # p
+    x_next[8] = np.clip(x_next[8], -5.0, 5.0)      # q
+    x_next[9] = np.clip(x_next[9], -5.0, 5.0)      # r
+    return x_next, xdot
+
+
+# -----------------------------------------------------------------------------
+# 3. Closed-loop rollout
+# -----------------------------------------------------------------------------
+
+def rollout_lpv_controller(phase, lam, steps=60, dt=0.2, perturb=None):
+    rec = LPV_LQR_GAINS[phase][float(lam)]
+    trim = rec["trim"]
+
+    if rec["quality"] == "BAD":
+        raise ValueError(f"{phase} λ={lam:.2f} is BAD quality; skip for rollout.")
+
+    x = trim["x_trim"].copy()
+    u_trim = trim["u_trim"].copy()
+    fuel_frac = trim["fuel_frac"]
+
+    if perturb is not None:
+        x = x + perturb
+
+    rows = []
+
+    for k in range(steps):
+        u_cmd, dbg = apply_lpv_lqr_control(x, phase, lam, x_ref=trim["x_trim"], u_trim=u_trim)
+        x_next, xdot = integrate_plant_one_step(x, u_cmd, phase, lam, fuel_frac, dt=dt)
+
+        rows.append({
+            "k": k,
+            "V": x[0],
+            "alpha_deg": x[1],
+            "beta_deg": x[2],
+            "h": x[3],
+            "phi_deg": np.degrees(x[4]),
+            "theta_deg": np.degrees(x[5]),
+            "p": x[7],
+            "q": x[8],
+            "r": x[9],
+            "de_deg": dbg["de_deg"],
+            "da_deg": dbg["da_deg"],
+            "dr_deg": dbg["dr_deg"],
+            "de_cmd_deg": dbg["de_cmd_deg"],
+            "throttle": dbg["throttle"],
+            "sat_e": dbg["sat_e"],
+            "sat_a": dbg["sat_a"],
+            "sat_r": dbg["sat_r"],
+            "dV": xdot[0],
+            "dalpha_deg_s": xdot[1],
+            "dh": xdot[3],
+        })
+
+        x = x_next
+
+        # crude termination guard
+        if x[3] < 35.0 or x[0] < 20.0 or abs(np.degrees(x[5])) > 45.0:
+            break
+
+    return pd.DataFrame(rows)
+
+
+# -----------------------------------------------------------------------------
+# 4. Run selected tests
+# -----------------------------------------------------------------------------
+
+test_cases = [
+    ("TC", 0.7000000000000001, np.array([+1.0, +0.3, 0.0, 0.0, 0.0, np.radians(1.0), 0.0, 0.0, 0.0, 0.0])),
+    ("CL", 0.7000000000000001, np.array([+1.0, +0.3, 0.0, 0.0, 0.0, np.radians(1.0), 0.0, 0.0, 0.0, 0.0])),
+    ("DS", 0.7000000000000001, np.array([+1.0, +0.3, 0.0, 0.0, 0.0, np.radians(1.0), 0.0, 0.0, 0.0, 0.0])),
+    ("LD", 0.7000000000000001, np.array([+1.0, +0.3, 0.0, 0.0, 0.0, np.radians(1.0), 0.0, 0.0, 0.0, 0.0])),
+]
+
+ROLLOUT_RESULTS = {}
+
+print("=" * 110)
+print(" Cell 12Re — Nonlinear closed-loop tests with redesigned LPV LQR")
+print("=" * 110)
+
+for phase, lam, perturb in test_cases:
+    df = rollout_lpv_controller(phase, lam, steps=60, dt=0.2, perturb=perturb)
+    ROLLOUT_RESULTS[(phase, lam)] = df
+
+    sat_e_rate = df["sat_e"].mean() if len(df) else np.nan
+    final = df.iloc[-1]
+
+    print(f"{phase} λ={lam:.2f} | steps={len(df):>3} | "
+          f"final V={final['V']:.2f} | final alpha={final['alpha_deg']:.2f} | "
+          f"final theta={final['theta_deg']:.2f} deg | final h={final['h']:.2f} | "
+          f"sat_e_rate={sat_e_rate:.2f}")
+
+print("\n✓ Nonlinear rollout tests complete.")
+print("  Inspect ROLLOUT_RESULTS[(phase, lam)].tail() for detailed behavior.")
