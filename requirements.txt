@@ -1,6 +1,7 @@
 # Direct notebook dependencies plus Jupyter and TensorBoard.
-# Unpinned: the source environment contains development/CUDA builds and
-# does not include threadpoolctl; this is not an exact environment lock.
+# Install these packages for the project notebooks.
+# Versions are unpinned; the original runs included development/CUDA builds.
+# This list is not an exact snapshot of the author's local environment.
 aerosandbox
 casadi
 control
