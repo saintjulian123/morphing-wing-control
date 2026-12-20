@@ -1,55 +1,132 @@
-# Flight control of a morphing-wing aircraft
+# Morphing Wing Control
 
-**Julian Chipo Nthoyiwa** · Mechanical Engineering, University of Botswana · Final-year simulation project
+This project is my attempt to explore aerospace engineering from a mechanical engineering background, while developing my understanding of aircraft aerodynamics and flight control.
 
-I set out to investigate whether changing wing geometry could reduce fuel use on a Cessna 172-class aircraft. The most informative tests came when I asked a more immediate question. **Could the simulated aircraft deliver the control inputs my feedback designs demanded?**
+I worked on it for my final-year project at the University of Botswana. I started with a question about fuel efficiency. An aircraft takes off, climbs, cruises, descends and lands under very different conditions. **Could it use less fuel if it could change the shape of its wing along the way?**
 
-I found locally stabilising feedback gains at all 37 operating points that passed my trim screen. In a separate nonlinear landing test, the requested elevator command exceeded its configured limit by more than 0.25° in 35% of samples. The project did not establish a fuel saving.
+With a laptop and the tools available to me, I explored that question in simulation using a Cessna 172-class aircraft model. I was also curious about reinforcement learning. Could a controller learn when to change the wing shape while keeping the aircraft on its intended flight path?
 
-[Read the control experiments](docs/control-experiments.md) · [Check the evaluation results](docs/results.md) · [Explore the notebooks and setup](docs/walkthrough.md)
+**I couldn’t establish a fuel saving.** What I found most useful came from trying to understand why the simulation behaved the way it did. Sometimes the controller asked for more elevator movement than I had allowed. Sometimes the learning algorithm earned a higher score for an unsuccessful approach. And in nine of ten cruise runs, the wing shape barely changed at all.
 
-## Three experiments worth inspecting
+[How it works](#how-it-works) · [What I learned](#what-i-learned) · [Explore the notebooks](#explore-the-notebooks) · [Results and limitations](docs/results.md)
 
-| Question | What I observed | Evidence |
-| --- | --- | --- |
-| Where could I design local feedback? | Of 44 phase and geometry combinations, 23 trims were rated good, 14 usable and 7 rejected. Both four-state models passed the controllability and closed-loop eigenvalue checks at each retained point. | [Trim and feedback tests](docs/control-experiments.md#local-feedback) |
-| What happened to a command as the aircraft state changed? | In a descent diagnostic, a +0.70°/s flight-path reference request passed unchanged in the initial state, fell to +0.24°/s with bank and sideslip, and was blocked in a separate high-angle-of-attack test. | [Command trace](docs/control-experiments.md#command-trace) |
-| Did higher reward mean a better landing? | In the same landing task, a run labelled `ground` earned +29.4 while a run labelled `landing_success` earned +24.9. | [Policy comparison](docs/control-experiments.md#policy-comparison) |
+## How it works
 
-## How the simulation worked
+I started with the cross-section of a wing, called an *airfoil*. I used the coordinates of three reference airfoils to generate two families of shapes, with 11 settings in each. The parameter **λ** selects a shape between two reference profiles. Changing it alters both the curvature and thickness of the section. I modelled the resulting shapes in software. I didn’t design or test a mechanism to move between them.
+
+The diagram follows the order in which the pieces fit together conceptually. The notebooks contain several versions of these experiments, and some steps depend on saved files from previous runs.
 
 ```text
-Airfoil coordinates → aerodynamic maps → trim and local models → feedback gains
-
-Policy → flight references → command governors ─────┐
-       ↳ shape request     → filter and rate limits ┘ → feedback → aircraft
-   ↑                                                               │
-   └────────────────── simulated state observations ────────────────┘
+Airfoil coordinate processing
+            ↓
+Parametric geometry generation
+            ↓
+Aircraft aerodynamic analysis
+            ↓
+Aerodynamic coefficient maps
+            ↓
+Stability and control derivatives
+            ↓
+Aircraft equilibrium calculations
+            ↓
+Local state-space models
+            ↓
+Feedback controller synthesis
+            ↓
+Nonlinear flight simulation
+            ↓
+Command management and constraints
+            ↓
+Reinforcement learning environment
+            ↓
+Policy training and evaluation
+            ↓
+Alternative aircraft model
+            ↓
+Disturbance and performance diagnostics
 ```
 
-The diagram summarises the development workflow. In the later evaluation I changed both the aircraft model and controller design. I used C172P coefficient tables from JSBSim with assumed shape effects and rebuilt feedback gains by pole placement. That experiment cannot independently validate the geometry-derived aerodynamics or the earlier LQR design.
+### What happens during a simulation step?
 
-## What the evaluation established
+A *policy* is the decision rule learned during training. It proposes changes to the flight targets and wing shape. The command governors can adjust the flight requests based on the aircraft’s state. A separate filter selects a wing setting, and rate limits restrict how quickly it can change.
 
-The [40 saved phase episodes](validation/comparison_results/metrics_jsbsim.csv) include four cruise runs labelled successful. **All four ended before the strict 120-second minimum.** Nine of ten cruise runs held effectively constant geometry. The [evaluation notes](docs/results.md) explain the stopping rule, tracking errors and limitations of the fuel comparison.
+```text
+     ┌─ Flight targets → Governors → Feedback controller ─┐
+Policy                                                    ├→ Aircraft
+  ↑  └─ Wing request → Geometry filter → Rate limits ──────┘      │
+  └──────────────── Updated observations ────────────────────────┘
+```
 
-## Current work · Is one cruise shape enough?
+The feedback controller uses the aircraft state to correct tracking errors. For example, if the policy asks for a steeper climb, the command governor can limit the request before the controller calculates how far to move the elevator, the tail surface that controls pitch.
 
-I am investigating whether a Cessna 172-class aircraft needs different trailing-edge camber settings at two cruise weights. At the same airspeed, altitude and centre of gravity, how much required thrust could a weight-dependent setting save over the best single fixed setting while retaining elevator travel in both directions?
+I trained Soft Actor-Critic (SAC) policies for different phases and tried them outside their training phase. In the later evaluation, the cruise policy also handled descent. The [project walkthrough](docs/walkthrough.md#training-rewards-and-policy-selection) explains the training sequence and which policies were used.
 
-The [six-case study design](docs/cruise-study.md) is a follow-up to this project. Results are pending.
+## What I learned
 
-## Explore the project
+### Could a controller that looked stable on paper run out of elevator travel?
 
-| Start here | Contents |
+For each flight phase and shape, I looked for *trim*, an operating condition where the forces and moments balance for the intended motion. Of 44 combinations, 37 passed my numerical screening. I designed linear quadratic regulators (LQR) for those 37 points. The linear models predicted stable responses to small disturbances around each point.
+
+When I tested the controller in the nonlinear simulation, I also recorded the difference between the requested elevator angle and the angle the simulation allowed. In one revised 12-second landing test, that difference exceeded 0.25° in **35% of samples**. Checking the eigenvalues alone would have missed how often the controller reached its limit.
+
+[See the trim counts and elevator tests](docs/control-experiments.md#local-feedback)
+
+### Where did a command change?
+
+I followed the same request through two command governors in a descent test. The request was to increase the flight-path angle at 0.70° per second.
+
+| Simulated condition | Requested | After longitudinal governor | After lateral governor |
+| --- | ---: | ---: | ---: |
+| Initial state | +0.70°/s | +0.70°/s | +0.70°/s |
+| 20° bank and 10° sideslip | +0.70°/s | +0.70°/s | +0.24°/s |
+| 12° angle of attack, bank and sideslip reset | +0.70°/s | 0.00°/s | 0.00°/s |
+
+I could see which part of the controller changed the request. These tests stop at the command output, so they cannot tell me whether the aircraft would recover safely.
+
+[Inspect the command trace](docs/control-experiments.md#command-trace)
+
+### Did a higher reward mean a better landing?
+
+In one set of eight simulated approaches, the highest score was **+29.4**. That run ended with the label `ground`. Another scored **−50.7** and met the simulated approach criterion. This made me look at the termination reason and aircraft state alongside the score. The runs had different starting conditions and durations, and the success label did not verify a touchdown.
+
+[Compare all eight approaches](docs/control-experiments.md#policy-comparison)
+
+### How much did the wing actually move?
+
+In the later evaluation, nine of ten cruise episodes had effectively constant λ. The filter also reported changing its incoming proposal at every recorded step in those runs. From the saved summaries alone, I can’t separate the influence of the policy, the filter and the allowed range of shapes.
+
+That matters for my original question. Giving the controller a way to change the wing was only one part of the problem. I also needed to check what shape the aircraft actually flew with and whether it completed the same task as the fixed-wing comparison.
+
+## Where the evaluation fell short
+
+- **The aircraft model changed.** I used AeroSandbox for the geometry-based analysis. Later I implemented C172P aerodynamic tables from JSBSim in Python and added assumed effects of morphing. I also rebuilt the feedback gains using pole placement. This comparison cannot independently validate the earlier shape predictions or LQR design.
+- **The success checks disagreed.** Four of 40 phase episodes were logged as successes, all in cruise. All four ended before the stricter 120-second minimum because the logger also accepted the relaxed training rule.
+- **The fuel comparison was uneven.** Runs ended at different times. The nominal fixed-wing baseline also allowed the geometry filter to act during a simulation step before resetting λ. I couldn’t verify equivalent flights with one wing held fixed throughout.
+- **The disturbance tests were incomplete.** I couldn’t verify that the final wind model affected the aerodynamic calculations used by the aircraft. The saved plots don’t establish gust rejection.
+
+[Read the full evaluation notes](docs/results.md) · [Inspect the 40 recorded episodes](validation/comparison_results/metrics_jsbsim.csv)
+
+## Explore the notebooks
+
+You can read the [control experiments](docs/control-experiments.md) and [project walkthrough](docs/walkthrough.md) without installing anything. The notebooks preserve the original development process, including failed runs and alternative implementations.
+
+| Stage | Where to look |
 | --- | --- |
-| [Control experiments](docs/control-experiments.md) | Short technical note with test conditions, source locations and a reproducible check |
-| [Airfoil geometry](docs/airfoil-method.md) | Two families of 11 interpolated sections, equations and geometry limitations |
-| [Project walkthrough](docs/walkthrough.md) | All six main notebooks in reading order, controller versions and policy selection |
-| [Setup and available artifacts](docs/walkthrough.md#setup-and-available-artifacts) | Dependencies, missing caches and local paths needed for rerunning experiments |
-| [Saved figures and datasets](docs/results.md#where-to-find-the-outputs) | Where to find the different evaluation batches |
+| Geometry | [Airfoil generation](interpolation/airfoil_generator.ipynb) · [Equations and assumptions](docs/airfoil-method.md) |
+| Aerodynamics and control | [01 · Stability](01_stability.ipynb) · [02 · Nonlinear stability](02_nonlinear_stability.ipynb) |
+| Learning and diagnostics | [03 · Training](03_training.ipynb) · [04 · Continued training](04_training_continued.ipynb) |
+| Alternative model and evaluation | [05 · Validation](validation/05_validation.ipynb) · [Saved outputs](docs/results.md#where-to-find-the-outputs) |
 
-The technical note and tables can be read without installing anything. The notebooks preserve the development history, including failed runs and alternative implementations.
+<details>
+<summary>View saved airfoil and stability figures</summary>
+
+![Stability analysis for the reference airfoils](figures/anchor_stability.png)
+
+![Eigenvalue locations across the modelled wing configurations](figures/lpv_eigenvalue_loci.png)
+
+</details>
+
+To check the reported numbers against the saved outputs, run `python docs/check_results.py` from the repository root with Python 3.9 or newer. The [checker](docs/check_results.py) uses the standard library. Rerunning the simulations requires additional files and configuration. See [setup and available artifacts](docs/walkthrough.md#setup-and-available-artifacts).
 
 ## Credits
 
