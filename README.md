@@ -22,7 +22,7 @@ I found locally stabilising feedback gains at all 37 operating points that passe
 Airfoil coordinates → aerodynamic maps → trim and local models → feedback gains
 
 Policy → flight references → command governors ─────┐
-       ↳ shape request     → filter and rate limits ┘→ feedback → aircraft
+       ↳ shape request     → filter and rate limits ┘ → feedback → aircraft
    ↑                                                               │
    └────────────────── simulated state observations ────────────────┘
 ```
