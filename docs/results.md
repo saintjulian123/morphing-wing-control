@@ -4,12 +4,11 @@
 
 ## Main evaluation batch
 
-The main summary uses 40 saved phase episodes. Four episodes met the logged success criterion, all in cruise. These results document the evaluated configuration, not a demonstrated full-flight capability.
-
+The CSV records four cruise successes. **None of the four lasted long enough to satisfy the strict cruise test.** The other 36 episodes have no logged success. Early stopping leaves subsequent tracking unknown.
 
 Source: [`validation/comparison_results/metrics_jsbsim.csv`](../validation/comparison_results/metrics_jsbsim.csv). Each row is one phase episode; these are not 40 complete flights. RMSE values below are arithmetic means of the per-episode RMSE values.
 
-| Phase | Successful episodes | Airspeed RMSE (m/s) | Altitude RMSE (m) |
+| Phase | Logged successes | Airspeed RMSE (m/s) | Altitude RMSE (m) |
 | --- | --- | --- | --- |
 | Takeoff/climb | 0/10 | 10.24 | 281.27 |
 | Cruise | 4/10 | 2.20 | 244.73 |
@@ -17,6 +16,16 @@ Source: [`validation/comparison_results/metrics_jsbsim.csv`](../validation/compa
 | Landing | 0/10 | 6.06 | 24.73 |
 
 The separate `validation/metrics_jsbsim.csv` contains an eight-episode batch (2/8 successful), which is not pooled with the 40-episode batch. The L/D and fuel percentages discussed below come from the saved comparison table in `validation/05_validation.ipynb`, cell 37, using a nominal fixed configuration of lambda = 0.5. Episode durations and termination conditions vary, so the fuel totals are not a matched, completed-mission efficiency comparison. The table's label “FLIGHT” denotes an unweighted mean of four phase means, not an integrated flight.
+
+### Why four runs were labelled successful
+
+The [evaluation notebook](../validation/05_validation.ipynb) contains two exit checks. Original cell 12 defines a strict cruise window of 120–600 seconds and requires 80 consecutive qualifying samples. Cell 20 can terminate on the relaxed training check, which omits the time window. Cell 34 accepts either the strict flag or a termination reason containing `success`. The four labelled runs ended at 9.4, 10.8, 40.6 and 74.6 seconds.
+
+### How much geometry changed
+
+I counted an episode as effectively constant when the logged standard deviation of λ was below 10⁻⁹. This applied to 4/10 climb, 9/10 cruise, 0/10 descent and 10/10 landing episodes. Landing geometry was locked by design. A constant value alone does not identify whether the policy, filter or bounds determined the shape.
+
+[Check these figures](control-experiments.md#verify-the-numbers) from the saved files.
 
 ## Fixed-configuration comparison
 

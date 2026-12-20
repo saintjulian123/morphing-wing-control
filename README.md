@@ -1,93 +1,55 @@
-# Morphing Wing Control
+# Flight control of a morphing-wing aircraft
 
-**A simulation-based final-year mechanical engineering project exploring aircraft aerodynamics, morphing-wing geometry, and flight control.**
+**Julian Chipo Nthoyiwa** · Mechanical Engineering, University of Botswana · Final-year simulation project
 
-I developed this project at the University of Botswana to explore aerospace engineering from a mechanical engineering background. Working with a laptop and software, I built a Python workflow connecting airfoil geometry, aerodynamic analysis, feedback control, and reinforcement learning on a Cessna 172-class aircraft model.
+I set out to investigate whether changing wing geometry could reduce fuel use on a Cessna 172-class aircraft. The most informative tests came when I asked a more immediate question. **Could the simulated aircraft deliver the control inputs my feedback designs demanded?**
 
-This repository preserves the project notebooks, selected trained policies, and saved simulation results. It is an exploratory academic project: the experiments include both successful phase episodes and documented failures.
+I found locally stabilising feedback gains at all 37 operating points that passed my trim screen. In a separate nonlinear landing test, the requested elevator command exceeded its configured limit by more than 0.25° in 35% of samples. The project did not establish a fuel saving.
 
-**Author:** Julian Chipo Nthoyiwa
+[Read the control experiments](docs/control-experiments.md) · [Check the evaluation results](docs/results.md) · [Explore the notebooks and setup](docs/walkthrough.md)
 
-## What I worked on
+## Three experiments worth inspecting
 
-- Generated a family of airfoil shapes by blending reference camber and thickness distributions.
-- Built aerodynamic coefficient sweeps, trim calculations, linearised models, and stability/control derivative analyses.
-- Developed scheduled feedback controllers and constrained reference governors.
-- Trained Soft Actor-Critic (SAC) policies through flight-phase curriculum stages.
-- Evaluated nonlinear responses, tracking, control activity, and morphing behaviour using a separate C172P-based coefficient representation.
+| Question | What I observed | Evidence |
+| --- | --- | --- |
+| Where could I design local feedback? | Of 44 phase and geometry combinations, 23 trims were rated good, 14 usable and 7 rejected. Both four-state models passed the controllability and closed-loop eigenvalue checks at each retained point. | [Trim and feedback tests](docs/control-experiments.md#local-feedback) |
+| What happened to a command as the aircraft state changed? | In a descent diagnostic, a +0.70°/s flight-path reference request passed unchanged in the initial state, fell to +0.24°/s with bank and sideslip, and was blocked in a separate high-angle-of-attack test. | [Command trace](docs/control-experiments.md#command-trace) |
+| Did higher reward mean a better landing? | In the same landing task, a run labelled `ground` earned +29.4 while a run labelled `landing_success` earned +24.9. | [Policy comparison](docs/control-experiments.md#policy-comparison) |
 
-The original controller experiments include LQR and predictive control. The later evaluation rebuilds gains using pole placement and uses constrained command adjustments rather than multistep aircraft prediction. The [project walkthrough](docs/walkthrough.md) distinguishes these stages.
+## How the simulation worked
 
-## Start here
+```text
+Airfoil coordinates → aerodynamic maps → trim and local models → feedback gains
 
-| To understand…                               | Open                                                                               |
-| -------------------------------------------- | ---------------------------------------------------------------------------------- |
-| The project stages and how the files connect | [Project walkthrough](docs/walkthrough.md)                                         |
-| How the airfoil shapes are generated         | [Airfoil morphing method](docs/airfoil-method.md)                                  |
-| The saved results and what they mean         | [Results and interpretation](docs/results.md)                                      |
-| How to inspect or run the notebooks          | [Setup and available artifacts](docs/walkthrough.md#setup-and-available-artifacts) |
+Policy → flight references → command governors ─────┐
+       ↳ shape request     → filter and rate limits ┘→ feedback → aircraft
+   ↑                                                               │
+   └────────────────── simulated state observations ────────────────┘
+```
 
-You can browse the notebooks and saved figures without installing the software. To repeat the workflow, generate your own aerodynamic/control caches and train your own policies, then point the notebooks to those outputs. Paths to my local training runs are retained as examples; selected checkpoints are included for reference. See the [setup guide](docs/walkthrough.md#setup-and-available-artifacts) and [requirements.txt](requirements.txt).
+The diagram summarises the development workflow. In the later evaluation I changed both the aircraft model and controller design. I used C172P coefficient tables from JSBSim with assumed shape effects and rebuilt feedback gains by pole placement. That experiment cannot independently validate the geometry-derived aerodynamics or the earlier LQR design.
 
-## Workflow and reading order
+## What the evaluation established
 
-**Airfoil geometry → aerodynamic analysis → trim and feedback control → policy training → evaluation**
+The [40 saved phase episodes](validation/comparison_results/metrics_jsbsim.csv) include four cruise runs labelled successful. **All four ended before the strict 120-second minimum.** Nine of ten cruise runs held effectively constant geometry. The [evaluation notes](docs/results.md) explain the stopping rule, tracking errors and limitations of the fuel comparison.
 
-| Stage                    | Notebook                                                    | What to look for                                              |
-| ------------------------ | ----------------------------------------------------------- | ------------------------------------------------------------- |
-| Geometry                 | [Airfoil generation](interpolation/airfoil_generator.ipynb) | Reference profiles and interpolated shape families            |
-| Aerodynamics and control | [01 · Stability](01_stability.ipynb)                        | Aerodynamic sweeps, derivatives and controller experiments    |
-| Nonlinear analysis       | [02 · Nonlinear stability](02_nonlinear_stability.ipynb)    | Anchor-airfoil analysis and nonlinear response                |
-| Learning                 | [03 · Training](03_training.ipynb)                          | Reinforcement-learning environment and training experiments   |
-| Continued learning       | [04 · Continued training](04_training_continued.ipynb)      | Curriculum stages and further policy experiments              |
-| Evaluation               | [05 · Evaluation](validation/05_validation.ipynb)           | C172P-based coefficient model, phase rollouts and comparisons |
+## Current work · Is one cruise shape enough?
 
-This is a reading order, not an automated execution pipeline. The notebooks retain alternative definitions and saved outputs from the development process.
+I am investigating whether a Cessna 172-class aircraft needs different trailing-edge camber settings at two cruise weights. At the same airspeed, altitude and centre of gravity, how much required thrust could a weight-dependent setting save over the best single fixed setting while retaining elevator travel in both directions?
 
-## Training approach
+The [six-case study design](docs/cruise-study.md) is a follow-up to this project. Results are pending.
 
-Training began with cruise, then continued through climb, descent and landing using warm-started policies. Each phase has its own reward terms: climb progress, steady cruise, controlled descent, or a stable landing approach. Only the current phase's reward branch is active, alongside shared penalties for undesirable behaviour.
+## Explore the project
 
-In my training runs, CPU-side environment simulation was the practical bottleneck rather than GPU capacity. The flight dynamics and control calculations run on the CPU, while neural-network operations can use the GPU. I used multiple environment workers to collect experience in parallel; the notebooks include a timing check because additional workers do not always improve throughput.
+| Start here | Contents |
+| --- | --- |
+| [Control experiments](docs/control-experiments.md) | Short technical note with test conditions, source locations and a reproducible check |
+| [Airfoil geometry](docs/airfoil-method.md) | Two families of 11 interpolated sections, equations and geometry limitations |
+| [Project walkthrough](docs/walkthrough.md) | All six main notebooks in reading order, controller versions and policy selection |
+| [Setup and available artifacts](docs/walkthrough.md#setup-and-available-artifacts) | Dependencies, missing caches and local paths needed for rerunning experiments |
+| [Saved figures and datasets](docs/results.md#where-to-find-the-outputs) | Where to find the different evaluation batches |
 
-A single policy did not give me the behaviour I wanted across the whole flight, so I explored selecting policies by phase. The current evaluation dispatches a TC policy for climb, a shared CL policy for cruise and descent, and an LD policy for landing. This provides autonomous control of the simulated aircraft during phase episodes, with the limited evaluation results reported below.
-
-See [training, rewards and policy selection](docs/walkthrough.md#training-rewards-and-policy-selection) for the curriculum, reward objectives, and distinction between development experiments and the current evaluation.
-
-## Selected work
-
-### Aerodynamic and stability analysis
-
-![Saved anchor-airfoil stability analysis](figures/anchor_stability.png)
-
-Anchor-airfoil analysis from the saved project runs.
-
-### Scheduled controller analysis
-
-![Saved eigenvalue loci across morphing configurations](figures/lpv_eigenvalue_loci.png)
-
-Local closed-loop eigenvalue analysis across morphing configurations. These checks concern the analysed models and operating points.
-
-## Evaluation snapshot
-
-The saved main evaluation contains **40 phase episodes**, of which **4 met the logged success criterion**, all in cruise. Mean cruise airspeed RMSE was **2.20 m/s**, while mean cruise altitude RMSE was **244.73 m**. The other phases exposed tracking and termination problems.
-
-The evaluation uses aerodynamic tables from JSBSim's C172P model within a Python simulation; it does not run the JSBSim simulator. The saved comparisons do not establish a fuel saving or a validated physical morphing-wing design.
-
-See [results and interpretation](docs/results.md) for the complete phase table, source files, and experimental limitations.
-
-## Repository at a glance
-
-| Folder                                                                                                | Contents                                                                                                |
-| ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| [interpolation](interpolation/)                                                                       | Geometry notebooks, helper scripts and reference coordinates                                            |
-| [fixed_airfoils](fixed_airfoils/)                                                                     | Shape families used for aerodynamic analysis, anchor files and working notes                            |
-| [agents](agents/)                                                                                     | Saved phase-agent models and corresponding normalisation files                                          |
-| [LD_LOCKED](LD_LOCKED/) and [final](final/)                                                           | Additional saved policy variants and associated artifacts                                               |
-| [figures](figures/)                                                                                   | Selected analysis figures                                                                               |
-| [validation](validation/)                                                                             | Evaluation notebook, metrics and comparison figures                                                     |
-| [validation_flight](validation_flight/), [policy_scope](policy_scope/), [eval_results](eval_results/) | Additional saved experiment outputs; see the [results guide](docs/results.md#where-to-find-the-outputs) |
-| [docs](docs/)                                                                                         | Reading guide, setup notes, methods and result interpretation                                           |
+The technical note and tables can be read without installing anything. The notebooks preserve the development history, including failed runs and alternative implementations.
 
 ## Credits
 
@@ -101,7 +63,7 @@ The bundled anchor files identify LS(1)-0413, SC(2)-0714, and NACA 23012 airfoil
 
 ## License and contact
 
-Project code: MIT; see `LICENSE`. Copyright (c) 2026 Julian Chipo Nthoyiwa.
+Project code is available under the [MIT licence](LICENSE). Copyright (c) 2026 Julian Chipo Nthoyiwa.
 
 Contact: Julian Chipo Nthoyiwa  
 Email: [nthoyiwaj@gmail.com](mailto:nthoyiwaj@gmail.com)

@@ -4,7 +4,7 @@
 
 ## Reading the project
 
-This repository is a record of a final-year simulation project, organised mainly as notebooks. Start with the saved figures and explanations, then follow the numbered notebooks to inspect the implementation. The notebooks contain successive experiments rather than a single packaged application.
+This repository is a record of a final-year simulation project, organised mainly as notebooks. Start with the [control experiments](control-experiments.md), then follow the numbered notebooks to inspect the implementation. The notebooks contain successive experiments rather than a single packaged application.
 
 | Stage | Source | Role in the project |
 | --- | --- | --- |
@@ -69,7 +69,7 @@ During development, the author found that one policy did not generalise satisfac
 
 This mapping appears in both the current `DISPATCH` dictionary and the saved cell 33 output. The two-policy development account should not be read as the checkpoint mapping for the current 40-episode CSV, which also records TC, CL, CL and LD policy labels.
 
-The system supplies autonomous commands to a simulated aircraft through the learned supervisor and feedback-control layers. The saved phase rollouts demonstrate that implemented control loop, with successes and failures; they do not establish reliable autonomous completion of a whole flight. The main CSV contains ten episodes per phase, a limited evaluation sample rather than a count of training transitions.
+The system supplies autonomous commands to a simulated aircraft through the learned supervisor and feedback-control layers. The saved phase rollouts demonstrate that implemented control loop, with [important scoring limitations](results.md#why-four-runs-were-labelled-successful); they do not establish reliable autonomous completion of a whole flight. The main CSV contains ten episodes per phase, a limited evaluation sample rather than a count of training transitions.
 
 ## Terms and phase labels
 
